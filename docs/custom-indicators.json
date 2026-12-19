@@ -1,0 +1,14 @@
+[
+  {
+    "name": "均线上穿",
+    "dialect": "tdx",
+    "isMain": true,
+    "formula": "{N,1,60,10}\n均线:MA(CLOSE,N),COLORYELLOW,LINETHICK2;\nDRAWTEXT(CROSS(CLOSE,均线),LOW,'上穿'),COLORRED;"
+  },
+  {
+    "name": "文华动量",
+    "dialect": "wenhua",
+    "isMain": false,
+    "formula": "PARAM[N,1,60,5];\n动量:C-REF(C,N),COLORSTICK;\n平滑:EMA(动量,3),COLORYELLOW;"
+  }
+]

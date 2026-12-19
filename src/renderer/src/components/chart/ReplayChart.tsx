@@ -13,16 +13,13 @@ import {
   HistogramSeries,
   LineStyle,
   type CandlestickData,
-  type HistogramData,
   type IChartApi,
   type IPriceLine,
   type ISeriesApi,
-  type LineData,
   type Logical,
   type Time,
   TickMarkType,
   type UTCTimestamp,
-  type WhitespaceData
 } from 'lightweight-charts'
 import type { Bar, ClosedTrade, Position } from '../../stores/training-store'
 import {
@@ -32,9 +29,10 @@ import {
   type IndicatorInstance,
   type IndicatorKind,
   type OverlayId,
-  type Series,
+  type OverlayLine,
   type SubPaneId
 } from '@shared/utils/indicators'
+import { syncPlot } from './formula-drawing'
 import { IndicatorLegend, type IndicatorRow } from './IndicatorLegend'
 import {
   DRAWING_COLORS,
@@ -106,6 +104,7 @@ const DRAWING_LABEL_KEYS: Record<DrawingType, MessageKey> = {
 }
 
 interface ReplayChartProps {
+  stockTf?: string
   bars: Bar[]
   cursor: number
   /** 主图当前是不是「选中窗口」；从副窗切回来时强制整段重画一次，清掉增量 update 留下的空洞 */
@@ -640,6 +639,7 @@ export function ReplayChart({
   onDrawingsChange,
   activeTool,
   onToolChange,
+  stockTf,
   watermark,
   timeframe,
   trades,
@@ -1001,31 +1001,52 @@ export function ReplayChart({
    * 否则在 H1 上刚打到 13:20 时，MA/MACD 的最后一点会用到 13:59 的收盘价，
    * 均线跟着往一根还没发生过的方向拐 —— 和 K 线本身被截断的口径就对不上了。
    */
+  const hasBuiltin = [...overlays, ...subPanes].some(inst => !inst.hidden && !inst.id.startsWith('custom_'))
   const calcBars = useMemo(() => {
+    if (!hasBuiltin) return bars
     if (!partialBar || bars.length === 0 || cursor < 0 || cursor >= bars.length) return bars
     const out = bars.slice()
     out[cursor] = partialBar
     return out
-  }, [bars, cursor, partialBar])
+  }, [bars, cursor, partialBar, hasBuiltin])
+
+  const formulaSource = useMemo(() => ({}), [bars])
+  const visibleCount = Math.max(0, Math.min(bars.length, cursor + 1))
+  // Built-ins already cover the entire session. Keep their arrays across cursor steps.
+  const builtins = useMemo(() => {
+    const overlaysById = new Map<string, OverlayLine[]>()
+    const panesById = new Map<string, ReturnType<typeof calcSubPaneView>>()
+    for (const inst of overlays) {
+      if (!inst.hidden && !inst.id.startsWith('custom_')) overlaysById.set(inst.uid,
+        calcOverlayLines(inst.id as OverlayId, calcBars, inst.params, inst.colors, !!stockTf))
+    }
+    for (const inst of subPanes) {
+      if (!inst.hidden && !inst.id.startsWith('custom_')) panesById.set(inst.uid,
+        calcSubPaneView(inst.id as SubPaneId, calcBars, inst.params,
+          { upColor: theme.upColor, downColor: theme.downColor }, inst.colors, !!stockTf))
+    }
+    return { overlaysById, panesById }
+  }, [calcBars, overlays, subPanes, stockTf, theme.upColor, theme.downColor])
 
   const overlayData = useMemo(() => {
-    const out: { key: string; uid: string; slot: string; color: string; values: Series }[] = []
+    const out: (OverlayLine & { uid: string })[] = []
     for (const inst of overlays) {
       // 点了小眼睛就不画线（也不建 series），参数还留着
       if (inst.hidden) continue
-      for (const line of calcOverlayLines(inst.id as OverlayId, calcBars, inst.params, inst.colors)) {
+      const lines = builtins.overlaysById.get(inst.uid) ?? calcOverlayLines(
+        inst.id as OverlayId, bars, inst.params, inst.colors, !!stockTf,
+        { instance: inst, source: formulaSource, count: visibleCount, lastBar: partialBar })
+      for (const line of lines) {
         // series key 带上实例 uid：同一个指标添加两次也不会互相覆盖
         out.push({
+          ...line,
           key: `${inst.uid}:${line.key}`,
-          uid: inst.uid,
-          slot: line.slot,
-          color: line.color,
-          values: line.values
+          uid: inst.uid
         })
       }
     }
     return out
-  }, [calcBars, overlays])
+  }, [builtins, bars, overlays, stockTf, formulaSource, visibleCount, partialBar])
 
   const subPaneData = useMemo(
     () =>
@@ -1034,18 +1055,20 @@ export function ReplayChart({
         .filter((inst) => !inst.hidden)
         .map((inst) => ({
           uid: inst.uid,
-          view: calcSubPaneView(
+          view: builtins.panesById.get(inst.uid) ?? calcSubPaneView(
             inst.id as SubPaneId,
-            calcBars,
+            bars,
             inst.params,
             {
               upColor: theme.upColor,
               downColor: theme.downColor
             },
-            inst.colors
+            inst.colors,
+            !!stockTf,
+            { instance: inst, source: formulaSource, count: visibleCount, lastBar: partialBar }
           )
         })),
-    [calcBars, subPanes, theme.upColor, theme.downColor]
+    [builtins, bars, subPanes, theme.upColor, theme.downColor, stockTf, formulaSource, visibleCount, partialBar]
   )
 
   /**
@@ -1056,11 +1079,12 @@ export function ReplayChart({
     () =>
       JSON.stringify({
         // 主图也要带上颜色，否则只改颜色不会触发重建，线色不生效
-        o: overlayData.map((l) => ({ k: l.key, c: l.color })),
+        o: overlayData.map((l) => ({ k: l.key, c: l.color, w: l.lineWidth, d: l.dashed, draw: !!l.drawing, type: l.type })),
         s: subPaneData.map((p) => ({
           u: p.uid,
+          f: p.view.format,
           k: p.view.series.map((s) => s.key),
-          t: p.view.series.map((s) => s.type),
+          t: p.view.series.map((s) => [s.type, s.lineWidth, s.dashed, !!s.drawing]),
           c: p.view.series.map((s) => s.color),
           g: p.view.guides
         }))
@@ -2046,12 +2070,20 @@ export function ReplayChart({
 
     // 3) 主图叠加（pane 0）
     for (const line of overlayData) {
+      if (line.type === 'hist') {
+        ensure(line.key, () => chart.addSeries(HistogramSeries, {
+          color: line.color, priceLineVisible: false, lastValueVisible: false
+        }, 0))
+        continue
+      }
       ensure(line.key, () =>
         chart.addSeries(
           LineSeries,
           {
             color: line.color,
-            lineWidth: 1,
+            lineVisible: !line.drawing,
+            lineStyle: line.dashed ? LineStyle.Dashed : LineStyle.Solid,
+            lineWidth: line.lineWidth ?? 1,
             priceLineVisible: false,
             lastValueVisible: false,
             crosshairMarkerVisible: false
@@ -2072,6 +2104,7 @@ export function ReplayChart({
             chart.addSeries(
               HistogramSeries,
               {
+                ...(ser.color ? { color: ser.color } : {}),
                 priceLineVisible: false,
                 lastValueVisible: false,
                 ...(isVolume ? { priceFormat: { type: 'volume' as const } } : {})
@@ -2085,6 +2118,9 @@ export function ReplayChart({
               LineSeries,
               {
                 color: ser.color,
+                lineVisible: !ser.drawing,
+                crosshairMarkerVisible: !ser.drawing,
+                lineStyle: ser.dashed ? LineStyle.Dashed : LineStyle.Solid,
                 lineWidth: ser.lineWidth ?? 1,
                 priceLineVisible: false,
                 lastValueVisible: false
@@ -2126,46 +2162,20 @@ export function ReplayChart({
     }
     // 主图被副图挤过之后高度变了，缓存的主图分界线位置得重新量
     metricsDirtyRef.current = true
-  }, [indicatorStructure, overlayData, subPaneData])
+  }, [indicatorStructure])
 
   // ---------- 指标 series：只灌数据 ----------
   useEffect(() => {
-    const visibleCount = Math.min(bars.length, cursor + 1)
-    const timeAt = (i: number): UTCTimestamp => bars[i].time as UTCTimestamp
-
-    const toLineData = (values: Series): (LineData | WhitespaceData)[] => {
-      const out: (LineData | WhitespaceData)[] = []
-      for (let i = 0; i < visibleCount; i++) {
-        const v = values[i]
-        out.push(v == null ? { time: timeAt(i) } : { time: timeAt(i), value: v })
-      }
-      return out
-    }
-
     for (const line of overlayData) {
-      const s = indicatorRefs.current.get(line.key) as ISeriesApi<'Line'> | undefined
-      if (s) s.setData(toLineData(line.values))
+      const api = indicatorRefs.current.get(line.key)
+      if (api) syncPlot(api, line, bars, visibleCount)
     }
-
     for (const entry of subPaneData) {
       for (const ser of entry.view.series) {
         const api = indicatorRefs.current.get(`${entry.uid}:${ser.key}`)
-        if (!api) continue
-        if (ser.type === 'hist') {
-          const data: HistogramData[] = []
-          for (let i = 0; i < visibleCount; i++) {
-            const v = ser.values[i]
-            if (v == null) continue
-            const color = ser.colors?.[i]
-            data.push(color ? { time: timeAt(i), value: v, color } : { time: timeAt(i), value: v })
-          }
-          ;(api as ISeriesApi<'Histogram'>).setData(data)
-        } else {
-          ;(api as ISeriesApi<'Line'>).setData(toLineData(ser.values))
-        }
+        if (api) syncPlot(api, ser, bars, visibleCount)
       }
     }
-
     redrawRef.current()
   }, [indicatorStructure, overlayData, subPaneData, bars, cursor])
 

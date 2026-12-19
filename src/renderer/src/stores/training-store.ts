@@ -1,3 +1,4 @@
+import type { SavedFormula } from '@shared/utils/formula'
 // ============================================================
 // TraderRewind — 训练（回放 + 下单）状态管理
 //
@@ -751,6 +752,26 @@ const PERSIST_INTERVAL = 800
 let prefsSaveTimer: ReturnType<typeof setTimeout> | null = null
 /** 成本模型的写盘节流 */
 let costSaveTimer: ReturnType<typeof setTimeout> | null = null
+
+export async function saveFormulaChange(items: SavedFormula[], prefs: IndicatorPrefs): Promise<void> {
+  const state = useTrainingStore.getState()
+  const pending = prefsSaveTimer
+  if (pending) clearTimeout(pending)
+  prefsSaveTimer = null
+  try {
+    await window.api.setFormulas(items, prefs)
+  } catch (error) {
+    if (pending && !prefsSaveTimer) saveIndicatorPrefs(state.indicatorPrefs)
+    throw error
+  }
+}
+
+export function applyFormulaPrefs(prefs: IndicatorPrefs): void {
+  const state = useTrainingStore.getState()
+  useTrainingStore.setState(state.activeSession ? { indicatorPrefs: prefs,
+    overlays: prefs.overlays, subPanes: prefs.subPanes } : { indicatorPrefs: prefs })
+  if (state.activeSession) state.persistState()
+}
 
 /**
  * 保存用户级指标偏好：先更新内存状态，稍后才落盘。

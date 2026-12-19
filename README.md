@@ -197,6 +197,25 @@ pane 共用同一条时间轴，同一个 x 只能对应一个时刻，硬塞两
 - 副图最多同时开 4 个
 - 加完之后在 K 线左上角点指标名就能改参数，参数随会话保存
 
+#### 导入自定义指标
+
+![自定义均线、上穿标记和动量副图](docs/screenshots/custom-indicators.png)
+
+在「训练 → 自定义指标」或图表「指标 → 导入 / 管理自定义指标」打开编辑器。可以粘贴源码、载入示例，或导入 UTF-8 / GBK 纯文本（`.txt`、`.tdx`、`.wh`、`.formula`）和 JSON 文件。JSON 支持单个对象和数组，可直接试用[双指标示例](docs/custom-indicators.json)。不支持加密公式和二进制指标包。
+
+选好方言、主图或副图后点击「保存」。训练中可直接「保存并添加到」当前窗口。批量导入后从「指标」菜单逐个添加。点击图例调整实例的参数和颜色。删除公式会同时移除已打开窗口中的对应实例。公式保存在本机的 `settings.json`。
+
+```text
+{N,1,60,10}
+均线:MA(CLOSE,N),COLORYELLOW,LINETHICK2;
+DRAWTEXT(CROSS(CLOSE,均线),LOW,'上穿'),COLORRED;
+```
+
+- 通达信使用 `{N,1,60,10}`，文华使用 `PARAM[N,1,60,10];`，分别声明参数名、最小值、最大值和默认值。用 `:=` 定义中间变量，`:` 输出曲线。
+- 支持 OHLC、VOL、MA、EMA、SMA、HHV、LLV、STD、SUM、COUNT、REF、CROSS、IF、BARSLAST 等常用语法。通达信公式在 A 股数据上按手读取成交量，其他情况使用原始成交量。
+- 支持颜色、线宽、虚线、柱状图、DRAWTEXT、STICKLINE 和 DRAWICON（1 上箭头、2 下箭头）。公式只允许受支持的语法，不执行脚本。跨周期引用、未来函数和不支持的函数会在保存前报错。
+- 单文件最大 1 MB，公式最长 32768 个字符，最多 64 条语句、16 个可见输出，公式库最多保存 100 个指标。
+
 ### 四、模拟下单与风控
 
 **下单**
@@ -592,6 +611,7 @@ npm install           # 安装依赖（postinstall 会自动 rebuild better-sqli
 npm run dev           # 启动开发环境
 npm run typecheck     # 类型检查
 node scripts/test-tdx.mjs  # 通达信导入、回滚和 A 股回放测试
+node scripts/test-formulas.mjs  # 自定义指标公式、绘图数据和参数迁移测试
 npm run build         # 构建到 out/
 npm run package:win   # 打 Windows 安装包（NSIS）
 npm run package:mac   # 打 macOS dmg

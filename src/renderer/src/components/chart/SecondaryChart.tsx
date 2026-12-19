@@ -20,16 +20,13 @@ import {
   LineSeries,
   LineStyle,
   type CandlestickData,
-  type HistogramData,
   type IChartApi,
   type IPriceLine,
   type ITimeScaleApi,
   type ISeriesApi,
-  type LineData,
   type MouseEventParams,
   type Time,
   type UTCTimestamp,
-  type WhitespaceData
 } from 'lightweight-charts'
 import { ChevronDown, Link2, Unlink2, X } from 'lucide-react'
 import clsx from 'clsx'
@@ -50,9 +47,10 @@ import {
   type IndicatorInstance,
   type IndicatorKind,
   type OverlayId,
-  type Series,
+  type OverlayLine,
   type SubPaneId
 } from '@shared/utils/indicators'
+import { syncPlot } from './formula-drawing'
 import { DEFAULT_CHART_THEME } from '@shared/types/chart-theme'
 import { useChartThemeStore } from '../../stores/chart-theme-store'
 import { useTimezoneStore } from '../../stores/timezone-store'
@@ -522,23 +520,22 @@ export function SecondaryChart({
   }, [digits])
 
   // ---------- 指标计算（和主图同一套：只依赖当前窗口已聚合的 bars） ----------
+  const formulaSource = useMemo(() => ({}), [rawBars, timeframe, stockTf])
   const overlayData = useMemo(() => {
-    const out: { key: string; uid: string; slot: string; color: string; values: Series }[] = []
+    const out: (OverlayLine & { uid: string })[] = []
     for (const inst of overlays) {
       // 小眼睛关掉：不画线，也不建 series；参数和颜色都留着
       if (inst.hidden) continue
-      for (const line of calcOverlayLines(inst.id as OverlayId, bars, inst.params, inst.colors)) {
+      for (const line of calcOverlayLines(inst.id as OverlayId, bars, inst.params, inst.colors, !!stockTf, { instance: inst, source: formulaSource, count: bars.length })) {
         out.push({
+          ...line,
           key: `${inst.uid}:${line.key}`,
-          uid: inst.uid,
-          slot: line.slot,
-          color: line.color,
-          values: line.values
+          uid: inst.uid
         })
       }
     }
     return out
-  }, [bars, overlays])
+  }, [bars, overlays, stockTf, formulaSource])
 
   const subPaneData = useMemo(
     () =>
@@ -551,10 +548,12 @@ export function SecondaryChart({
             bars,
             inst.params,
             { upColor: theme.upColor, downColor: theme.downColor },
-            inst.colors
+            inst.colors,
+            !!stockTf,
+            { instance: inst, source: formulaSource, count: bars.length }
           )
         })),
-    [bars, subPanes, theme.upColor, theme.downColor]
+    [bars, subPanes, theme.upColor, theme.downColor, stockTf, formulaSource]
   )
 
   /**
@@ -567,12 +566,12 @@ export function SecondaryChart({
   const indicatorStructure = useMemo(
     () =>
       JSON.stringify({
-        o: overlayData.map((l) => ({ k: l.key, c: l.color })),
+        o: overlayData.map((l) => ({ k: l.key, c: l.color, w: l.lineWidth, d: l.dashed, draw: !!l.drawing, type: l.type })),
         s: subPaneData.map((p) => ({
           u: p.uid,
           f: p.view.format,
           k: p.view.series.map((s) => s.key),
-          t: p.view.series.map((s) => s.type),
+          t: p.view.series.map((s) => [s.type, s.lineWidth, s.dashed, !!s.drawing]),
           c: p.view.series.map((s) => s.color),
           g: p.view.guides
         }))
@@ -668,12 +667,20 @@ export function SecondaryChart({
 
     // 3) 主图叠加（pane 0）
     for (const line of overlayData) {
+      if (line.type === 'hist') {
+        ensure(line.key, () => chart.addSeries(HistogramSeries, {
+          color: line.color, priceLineVisible: false, lastValueVisible: false
+        }, 0))
+        continue
+      }
       ensure(line.key, () =>
         chart.addSeries(
           LineSeries,
           {
             color: line.color,
-            lineWidth: 1,
+            lineVisible: !line.drawing,
+            lineStyle: line.dashed ? LineStyle.Dashed : LineStyle.Solid,
+            lineWidth: line.lineWidth ?? 1,
             priceLineVisible: false,
             lastValueVisible: false,
             crosshairMarkerVisible: false
@@ -694,6 +701,7 @@ export function SecondaryChart({
             chart.addSeries(
               HistogramSeries,
               {
+                ...(ser.color ? { color: ser.color } : {}),
                 priceLineVisible: false,
                 lastValueVisible: false,
                 ...(isVolume ? { priceFormat: { type: 'volume' as const } } : {})
@@ -707,6 +715,9 @@ export function SecondaryChart({
               LineSeries,
               {
                 color: ser.color,
+                lineVisible: !ser.drawing,
+                crosshairMarkerVisible: !ser.drawing,
+                lineStyle: ser.dashed ? LineStyle.Dashed : LineStyle.Solid,
                 lineWidth: ser.lineWidth ?? 1,
                 priceLineVisible: false,
                 lastValueVisible: false
@@ -750,40 +761,14 @@ export function SecondaryChart({
 
   // ---------- 指标 series：只灌数据（回放每推进一格走这里，不重建） ----------
   useEffect(() => {
-    const toLineData = (values: Series): (LineData | WhitespaceData)[] => {
-      const out: (LineData | WhitespaceData)[] = []
-      for (let i = 0; i < bars.length; i++) {
-        const v = values[i]
-        out.push(v == null ? { time: bars[i].time as UTCTimestamp } : { time: bars[i].time as UTCTimestamp, value: v })
-      }
-      return out
-    }
-
     for (const line of overlayData) {
-      const s = indicatorRefs.current.get(line.key) as ISeriesApi<'Line'> | undefined
-      if (s) s.setData(toLineData(line.values))
+      const api = indicatorRefs.current.get(line.key)
+      if (api) syncPlot(api, line, bars, bars.length)
     }
-
     for (const entry of subPaneData) {
       for (const ser of entry.view.series) {
         const api = indicatorRefs.current.get(`${entry.uid}:${ser.key}`)
-        if (!api) continue
-        if (ser.type === 'hist') {
-          const data: HistogramData[] = []
-          for (let i = 0; i < bars.length; i++) {
-            const v = ser.values[i]
-            if (v == null) continue
-            const color = ser.colors?.[i]
-            data.push(
-              color
-                ? { time: bars[i].time as UTCTimestamp, value: v, color }
-                : { time: bars[i].time as UTCTimestamp, value: v }
-            )
-          }
-          ;(api as ISeriesApi<'Histogram'>).setData(data)
-        } else {
-          ;(api as ISeriesApi<'Line'>).setData(toLineData(ser.values))
-        }
+        if (api) syncPlot(api, ser, bars, bars.length)
       }
     }
   }, [bars, overlayData, subPaneData, indicatorStructure])

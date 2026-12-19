@@ -16,6 +16,7 @@ import {
   updateExecutionCost,
   updateAutoShotTimeframes,
   updateIndicatorPrefs,
+  updateFormulas,
   updateStorageDir,
   updateTimezone,
   updateLocale,
@@ -165,6 +166,9 @@ export function registerSettingsHandlers(): void {
       return { ok: false, error: e?.message ?? String(e) }
     }
   })
+
+  ipcMain.handle(IPC.FORMULAS_GET, () => loadSettings().formulas)
+  ipcMain.handle(IPC.FORMULAS_SET, (_event, items, prefs) => updateFormulas(items, prefs))
 
   // 指标显示偏好（默认全关，用户改过之后所有回测集通用）
   ipcMain.handle(IPC.SETTINGS_GET_INDICATOR_PREFS, () => loadSettings().indicatorPrefs)

@@ -1,3 +1,5 @@
+import { installLibrary, library, prepareLibrary } from '../shared/utils/formula-library'
+import type { SavedFormula } from '../shared/utils/formula'
 // ============================================================
 // TraderRewind — 应用设置（JSON，独立于数据库）
 // K 线数据目录 与 训练/回测数据目录 分开存放
@@ -13,6 +15,7 @@ import { DEFAULT_TIMEZONE, normalizeTimezone } from '@shared/types/timezone'
 import { DEFAULT_LOCALE, normalizeLocale, type Locale } from '@shared/types/locale'
 import {
   DEFAULT_INDICATOR_PREFS,
+  migrateFormulas,
   normalizeIndicatorPrefs,
   type IndicatorPrefs
 } from '@shared/types/indicator-prefs'
@@ -27,8 +30,9 @@ import {
   type McpSettings
 } from '@shared/types/mcp'
 import { normalizeAutoShotTimeframes } from '@shared/types/auto-shot'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { dirname, join, normalize } from 'node:path'
+import { existsSync } from 'node:fs'
+import { readSettingsFile, writeSettingsFile } from './settings-file'
+import { join, normalize } from 'node:path'
 
 export interface AppSettings {
   /** K 线行情数据目录（market.db） */
@@ -41,6 +45,7 @@ export interface AppSettings {
   timezone: string
   /** 界面语言：只影响界面文案，数据/文件/用户输入不动 */
   locale: Locale
+  formulas: SavedFormula[]
   /** 指标显示偏好（用户级，跨回测集统一）；默认一个都不开 */
   indicatorPrefs: IndicatorPrefs
   /** 标签库：下单备注浮窗里可一键点亮的常用标签；默认见 DEFAULT_TAG_LIBRARY */
@@ -69,6 +74,7 @@ function defaults(): AppSettings {
     chartTheme: { ...DEFAULT_CHART_THEME },
     timezone: DEFAULT_TIMEZONE,
     locale: DEFAULT_LOCALE,
+    formulas: [],
     indicatorPrefs: { ...DEFAULT_INDICATOR_PREFS },
     tradeTags: [...DEFAULT_TAG_LIBRARY],
     executionCost: { ...DEFAULT_EXECUTION_COST },
@@ -94,8 +100,8 @@ export function loadSettings(): AppSettings {
   const file = settingsFile()
   const def = defaults()
   try {
-    if (existsSync(file)) {
-      const raw = JSON.parse(readFileSync(file, 'utf-8')) as Partial<AppSettings>
+    const raw = readSettingsFile(file) as Partial<AppSettings> | undefined
+    if (raw) {
       /**
        * 老版本的 settings.json 里没有 tradeTags 这个字段。
        * 那种情况要给新装的默认标签库，不能当成「用户主动清空过」——
@@ -109,6 +115,7 @@ export function loadSettings(): AppSettings {
         chartTheme: normalizeTheme((raw as any).chartTheme),
         timezone: normalizeTimezone((raw as any).timezone),
         locale: normalizeLocale((raw as any).locale),
+        formulas: installLibrary(prepareLibrary(Array.isArray(raw.formulas) ? raw.formulas.slice(0, 100) : [], true)),
         indicatorPrefs: normalizeIndicatorPrefs((raw as any).indicatorPrefs),
         tradeTags: rawTags === undefined ? [...def.tradeTags] : normalizeTagLibrary(rawTags),
         executionCost: normalizeExecutionCost((raw as any).executionCost),
@@ -117,19 +124,19 @@ export function loadSettings(): AppSettings {
       }
       return cache
     }
-  } catch {
-    // 损坏则回退默认
+  } catch (error) {
+    console.warn('读取设置失败', error)
+    library.clear()
+    return (cache = def)
   }
   cache = def
-  saveSettings(cache)
+  if (!existsSync(file) && !existsSync(file + '.bak')) saveSettings(cache)
   return cache
 }
 
 export function saveSettings(next: AppSettings): void {
+  writeSettingsFile(settingsFile(), next)
   cache = next
-  const file = settingsFile()
-  mkdirSync(dirname(file), { recursive: true })
-  writeFileSync(file, JSON.stringify(next, null, 2), 'utf-8')
 }
 
 export function updateChartTheme(theme: unknown): AppSettings {
@@ -163,7 +170,22 @@ export function updateTradeTags(tags: unknown): AppSettings {
   return next
 }
 
-/** 保存指标显示偏好（用户级，跨回测集统一） */
+/** 先校验整批公式，保存失败则恢复上一次成功注册的定义。 */
+export function updateFormulas(items: SavedFormula[], prefs?: unknown): SavedFormula[] {
+  const current = loadSettings()
+  const previous = new Map(library)
+  const formulas = installLibrary(prepareLibrary(items))
+  try {
+    saveSettings({ ...current, formulas, indicatorPrefs: prefs === undefined
+      ? { ...current.indicatorPrefs, ...migrateFormulas(current.indicatorPrefs, previous) }
+      : normalizeIndicatorPrefs(prefs) })
+    return formulas
+  } catch (error) {
+    installLibrary(previous)
+    throw error
+  }
+}
+
 export function updateIndicatorPrefs(prefs: unknown): AppSettings {
   const current = loadSettings()
   const next: AppSettings = { ...current, indicatorPrefs: normalizeIndicatorPrefs(prefs) }

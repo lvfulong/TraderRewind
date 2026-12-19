@@ -199,6 +199,8 @@ export const IPC = {
   // 界面语言（中文 / English）
   SETTINGS_GET_LOCALE: 'settings:getLocale',
   SETTINGS_SET_LOCALE: 'settings:setLocale',
+  FORMULAS_GET: 'formulas:get',
+  FORMULAS_SET: 'formulas:set',
   SETTINGS_GET_INDICATOR_PREFS: 'settings:getIndicatorPrefs',
   SETTINGS_SET_INDICATOR_PREFS: 'settings:setIndicatorPrefs',
   SETTINGS_GET_TRADE_TAGS: 'settings:getTradeTags',

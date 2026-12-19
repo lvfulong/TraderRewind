@@ -1,3 +1,5 @@
+import { library } from '@shared/utils/formula-library'
+import { validateFormulaParams } from '@shared/utils/formula'
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import clsx from 'clsx'
 import { X, RotateCcw, Eye, EyeOff } from 'lucide-react'
@@ -443,6 +445,7 @@ function IndicatorPanel({
   onRemove?: (kind: IndicatorKind, uid: string) => void
   onClose: () => void
 }): React.JSX.Element {
+  const [paramError, setParamError] = useState('')
   const id = row.inst.id as IndicatorId
   const { t, locale } = useT()
   const fields = indicatorFields(id)
@@ -525,6 +528,16 @@ function IndicatorPanel({
               const v = Number(e.target.value)
               if (!Number.isFinite(v)) return
               const clamped = Math.min(f.max, Math.max(f.min, v))
+              const custom = library.get(id)
+              if (custom) {
+                try {
+                  validateFormulaParams(custom.program, { ...row.inst.params, [f.key]: clamped })
+                  setParamError('')
+                } catch (error) {
+                  setParamError((error as Error).message)
+                  return
+                }
+              }
               onParams?.(row.kind, row.inst.uid, f.key, clamped)
             }}
             onKeyDown={(e) => {
@@ -538,6 +551,7 @@ function IndicatorPanel({
         </label>
       ))}
 
+      {paramError && <p role="alert" className="text-xs text-red-500">{paramError}</p>}
       {slots.length > 0 && (
         <>
           <div className="mt-2 mb-1 flex items-center gap-1.5 border-t border-[var(--border-subtle)] pt-1.5">
@@ -584,7 +598,7 @@ function IndicatorPanel({
       <div className="mt-2 flex items-center gap-1 border-t border-[var(--border-subtle)] pt-1.5">
         <button
           type="button"
-          onClick={() => onReset?.(row.kind, row.inst.uid)}
+          onClick={() => { setParamError(''); onReset?.(row.kind, row.inst.uid) }}
           title={t('ind.resetHint')}
           className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] px-1.5 py-[1px] text-[10px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
         >

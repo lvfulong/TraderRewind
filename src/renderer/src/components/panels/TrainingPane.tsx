@@ -1,3 +1,7 @@
+import { FormulaDialog } from '../chart/FormulaDialog'
+import { installLibrary, library, prepareLibrary } from '@shared/utils/formula-library'
+import type { SavedFormula } from '@shared/utils/formula'
+import { saveFormulaChange, applyFormulaPrefs } from '../../stores/training-store'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Play,
@@ -76,6 +80,7 @@ import {
 } from '@shared/utils/indicators'
 import {
   normalizeIndicatorList,
+  planFormulaChange,
   type IndicatorSet
 } from '@shared/types/indicator-prefs'
 import { DRAWING_TOOLS, type DrawingType } from '@shared/types/drawing'
@@ -476,6 +481,14 @@ export function TrainingPane(): React.JSX.Element {
   /** 重置确认浮窗 */
   const [confirmReset, setConfirmReset] = useState(false)
   const [tool, setTool] = useState<DrawingType | null>(null)
+  const [editorOpen, setEditorOpen] = useState(false)
+  const [formulas, setFormulas] = useState(() => [...library.values()].map(x => x.definition))
+  const formulaTitle = locale === 'en' ? 'Custom indicators' : '自定义指标'
+  const openFormulas = (): void => {
+    setIndicatorMenu(false)
+    if (playing) setPlaying(false)
+    setEditorOpen(true)
+  }
   const [indicatorMenu, setIndicatorMenu] = useState(false)
   // 工具栏显示的周期（可配置）
   const [savedTfs, setToolbarTfs] = useState<string[]>(() => {
@@ -1929,12 +1942,31 @@ export function TrainingPane(): React.JSX.Element {
     setSubTf
   ])
 
+  async function saveFormulas(next: SavedFormula[], apply?: SavedFormula) {
+    const prepared = prepareLibrary(next)
+    const prefs = useTrainingStore.getState().indicatorPrefs
+    const main = activeSession ? { overlays, subPanes } : prefs
+    const target = activeSub ? subCharts.indexOf(activeSub) + 1 : 0
+    const [updated, ...subs] = planFormulaChange(prepared, [main, ...subCharts], target,
+      apply?.id, t('training.subPaneLimit', { n: MAX_SUB_PANES }))
+    const nextPrefs = { ...prefs, ...updated, customized: prefs.customized || (!!apply && !activeSub) }
+    await saveFormulaChange(next, nextPrefs)
+    setFormulas(installLibrary(prepared))
+    applyFormulaPrefs(nextPrefs)
+    const byId = new Map(subCharts.map((sub, i) => [sub.id, subs[i]]))
+    setSubCharts(prev => prev.map(sub => ({ ...sub, ...byId.get(sub.id) })))
+  }
+
   // 待删除的会话（用于确认浮窗）
   const pendingDelete =
     confirmDeleteId == null ? null : (sessions.find((s) => s.id === confirmDeleteId) ?? null)
 
   return (
     <div className="h-full flex">
+      {editorOpen && (
+        <FormulaDialog list={formulas} target={activeSession ? activePaneName : undefined}
+          onClose={() => setEditorOpen(false)} onSave={saveFormulas} />
+      )}
       {sessionSidebarOpen ? (
       <aside
         className="relative shrink-0 border-r border-[var(--border-subtle)] bg-[var(--surface-1)] flex flex-col min-h-0"
@@ -1970,6 +2002,10 @@ export function TrainingPane(): React.JSX.Element {
               <ChevronsLeft size={13} />
             </button>
           </div>
+          <button onClick={openFormulas}
+            className="flex w-full items-center justify-center gap-1.5 rounded-md border border-[var(--border-subtle)] px-2 py-1.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--surface-3)]">
+            <FileText size={12} />{formulaTitle}
+          </button>
           {newGroupOpen && (
             <div className="mb-2 flex items-center gap-1">
               <input
@@ -2466,7 +2502,19 @@ export function TrainingPane(): React.JSX.Element {
               </button>
 
               {indicatorMenu && (
-                <div className="absolute left-0 top-full z-30 mt-1 w-[206px] rounded-md border border-[var(--border-strong)] bg-[var(--surface-1)] p-2 shadow-xl">
+                <div className="absolute left-0 top-full z-30 mt-1 max-h-[70vh] w-[224px] overflow-y-auto rounded-md border border-[var(--border-strong)] bg-[var(--surface-1)] p-2 shadow-xl">
+                  <button onClick={openFormulas}
+                    className="mb-2 flex w-full items-center justify-center gap-1 rounded bg-[var(--c-accent-tint)] py-1.5 text-[11px] text-[var(--c-accent)]">
+                    <Plus size={12} />{locale === 'en' ? 'Import / manage formulas' : '导入 / 管理自定义指标'}
+                  </button>
+                  {formulas.map(item => (
+                    <button key={item.id} disabled={!item.isMain && activeSubPanes.length >= MAX_SUB_PANES}
+                      onClick={() => addIndicatorToActive(item.isMain ? 'overlay' : 'sub', item.id)}
+                      className="flex w-full items-center gap-1.5 rounded px-1 py-1 text-left text-[11px] hover:bg-[var(--surface-3)] disabled:opacity-40">
+                      <Plus size={10}/><span className="truncate">{item.name}</span>
+                      <small className="ml-auto shrink-0 text-[var(--text-muted)]">{item.isMain ? t('settings.indicator.overlay') : t('settings.indicator.subPane')}</small>
+                    </button>
+                  ))}
                   {/* 指标加到哪个窗口：主图 / 窗口2 / 窗口3，一眼可见 */}
                   <div className="mb-2 flex items-center gap-1 border-b border-[var(--border-subtle)] pb-1.5 text-[9px] uppercase tracking-wider text-[var(--text-faint)]">
                     {t('training.indicatorTarget')}
@@ -2877,6 +2925,7 @@ export function TrainingPane(): React.JSX.Element {
                 </div>
               ) : (
                 <ReplayChart
+                  stockTf={stockTf}
                   bars={bars}
                   cursor={cursor}
                   active={!activeSub}

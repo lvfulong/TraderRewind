@@ -7,6 +7,8 @@
 //  · 主图叠加和副图都支持多选，参数由用户自己调，不再写死
 // ============================================================
 
+import { evaluateFormula, validateFormulaParams, type FormulaReplay, type FormulaId, type FormulaStyle } from './formula'
+import { library } from './formula-library'
 import type { Bar } from './timeframe'
 
 /** 与 bars 等长的指标值序列，预热期为 null */
@@ -251,8 +253,8 @@ export interface IndicatorDef<I extends string> {
   defaults: Record<string, number>
 }
 
-export type OverlayId = 'ema' | 'boll'
-export type SubPaneId = 'vol' | 'macd' | 'rsi' | 'kdj' | 'cci' | 'atr' | 'obv'
+export type OverlayId = FormulaId | 'ema' | 'boll'
+export type SubPaneId = FormulaId | 'vol' | 'macd' | 'rsi' | 'kdj' | 'cci' | 'atr' | 'obv'
 export type IndicatorId = OverlayId | SubPaneId
 
 /**
@@ -281,7 +283,7 @@ export type IndicatorParams = Partial<Record<IndicatorId, Record<string, number>
 
 /** 是否是主图叠加类指标 */
 export function isOverlayId(id: IndicatorId): boolean {
-  return OVERLAYS.some((o) => o.id === id)
+  return library.get(id)?.definition.isMain ?? OVERLAYS.some((o) => o.id === id)
 }
 
 /** 指标挂在哪儿：主图叠加 / 副图 */
@@ -424,6 +426,10 @@ const COLOR_SLOTS: Record<IndicatorId, ColorSlot[]> = {
 
 /** 这个指标能单独配几处颜色（空数组 = 颜色由主题控制） */
 export function indicatorColorSlots(id: IndicatorId): ColorSlot[] {
+  const custom = library.get(id)
+  if (custom) return custom.program.statements.filter(s => s.visible).map(s => ({
+    slot: s.name, label: s.name.startsWith('$') ? s.expr.op : s.name, color: s.color
+  }))
   return COLOR_SLOTS[id] ?? []
 }
 
@@ -453,6 +459,15 @@ export function instancePrimaryColor(inst: IndicatorInstance): string {
 }
 
 function findDef(id: IndicatorId): IndicatorDef<IndicatorId> {
+  const custom = library.get(id)?.definition
+  if (custom) return {
+    id, label: custom.name,
+    params: custom.params.map(p => ({
+      key: p.name, label: p.name, min: p.min, max: p.max,
+      step: [p.defaultValue, p.min, p.max].every(Number.isInteger) ? 1 : 0.01
+    })),
+    defaults: Object.fromEntries(custom.params.map(p => [p.name, p.defaultValue]))
+  }
   const found =
     (OVERLAYS.find((o) => o.id === id) as IndicatorDef<IndicatorId> | undefined) ??
     (SUB_PANES.find((s) => s.id === id) as IndicatorDef<IndicatorId> | undefined)
@@ -476,6 +491,11 @@ export function resolveParams(
       const v = raw[f.key]
       if (typeof v === 'number' && Number.isFinite(v)) out[f.key] = clamp(v, f.min, f.max)
     }
+  }
+  const custom = library.get(id)
+  if (custom && raw) {
+    try { validateFormulaParams(custom.program, out) }
+    catch { return { ...def.defaults } }
   }
   return out
 }
@@ -525,7 +545,9 @@ export const INDICATOR_COLORS: Record<IndicatorId, string> = {
 // 渲染数据
 // ------------------------------------------------------------
 
-export interface OverlayLine {
+export interface OverlayLine extends FormulaStyle {
+  type?: 'line' | 'hist'
+  colors?: string[]
   key: string
   /** 对应的颜色槽位（十字线读数按它取色/取当前值） */
   slot: string
@@ -538,10 +560,14 @@ export function overlayLines(
   id: OverlayId,
   bars: Bar[],
   params?: Record<string, number> | null,
-  colors?: Record<string, string> | null
+  colors?: Record<string, string> | null,
+  stock = false,
+  replay?: FormulaReplay
 ): OverlayLine[] {
   const p = params ?? resolveParams(id)
   const c = resolveColors(id, colors)
+  const custom = library.get(id)
+  if (custom) return evaluateFormula(custom.program, bars, p, c, stock && custom.definition.dialect === 'tdx' ? 100 : 1, replay)
   if (id === 'ema') {
     const out: OverlayLine[] = []
     const periods = [p.p1, p.p2, p.p3]
@@ -565,7 +591,7 @@ export function overlayLines(
   ]
 }
 
-export interface SubPaneSeries {
+export interface SubPaneSeries extends FormulaStyle {
   key: string
   /** 对应的颜色槽位 / 读数标签（hist 用 hist、单线用 main） */
   slot: string
@@ -574,7 +600,6 @@ export interface SubPaneSeries {
   color?: string
   /** hist 专用：逐根颜色（长度与 values 一致，空串表示跟默认色） */
   colors?: string[]
-  lineWidth?: 1 | 2
 }
 
 export interface SubPaneGuide {
@@ -614,11 +639,19 @@ export function subPaneView(
   bars: Bar[],
   params: Record<string, number> | null,
   theme: { upColor: string; downColor: string },
-  colors?: Record<string, string> | null
+  colors?: Record<string, string> | null,
+  stock = false,
+  replay?: FormulaReplay
 ): SubPaneView {
   const p = params ?? resolveParams(id)
   const title = indicatorTitle(id, p)
   const c = resolveColors(id, colors)
+
+  const custom = library.get(id)
+  if (custom) return {
+    id, title, guides: [], format: 'plain',
+    series: evaluateFormula(custom.program, bars, p, c, stock && custom.definition.dialect === 'tdx' ? 100 : 1, replay)
+  }
 
   if (id === 'vol') {
     return {

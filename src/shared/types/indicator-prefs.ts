@@ -8,7 +8,10 @@
 //  · 列表里存的是「实例」而不是 id —— 同一个指标可以添加多次（两条 RSI、两组均线…）
 // ============================================================
 
+import { library, installLibrary } from '../utils/formula-library'
 import {
+  MAX_SUB_PANES,
+  makeInstance,
   OVERLAYS,
   SUB_PANES,
   createInstanceUid,
@@ -105,7 +108,9 @@ function normalizeList(raw: unknown, allowed: string[]): IndicatorInstance[] {
   for (const item of raw) {
     if (!item || typeof item !== 'object') continue
     const id = (item as { id?: unknown }).id
-    if (typeof id !== 'string' || !allowed.includes(id)) continue
+    if (typeof id !== 'string') continue
+    const custom = library.get(id)?.definition
+    if (custom ? custom.isMain !== (allowed === OVERLAY_IDS) : !allowed.includes(id)) continue
     const rawUid = (item as { uid?: unknown }).uid
     let uid = typeof rawUid === 'string' && rawUid ? rawUid : createInstanceUid()
     while (seen.has(uid)) uid = createInstanceUid()
@@ -163,5 +168,56 @@ export function normalizeIndicatorPrefs(value: unknown): IndicatorPrefs {
     overlays,
     subPanes,
     customized: raw.customized === true
+  }
+}
+
+/** Stable formula ids allow renames. Migrate edited parameters by name in every pane. */
+export function migrateFormulas(set: IndicatorSet, before: typeof library): IndicatorSet {
+  const next: IndicatorSet = { overlays: [], subPanes: [] }
+  for (const kind of ['overlays', 'subPanes'] as const) {
+    for (const item of set[kind]) {
+      const old = before.get(item.id)?.definition
+      if (!old) {
+        next[kind].push(item)
+        continue
+      }
+      const def = library.get(item.id)?.definition
+      if (!def) continue
+      const values: Record<string, number> = {}
+      for (const param of def.params) {
+        const prev = old.params.find(p => p.name === param.name)
+        const v = item.params[param.name]
+        if (prev && Number.isFinite(v) && v !== prev.defaultValue) values[param.name] = v
+      }
+      next[def.isMain ? 'overlays' : 'subPanes'].push({
+        ...item, params: resolveParams(item.id, { [item.id]: values }),
+        colors: normalizeColors(item.id, item.colors)
+      })
+    }
+  }
+  return next
+}
+
+// Resolve parameters against the new definitions synchronously, without publishing
+// them to the UI until the main process has saved the complete change.
+export function planFormulaChange(
+  prepared: typeof library, panes: IndicatorSet[], target: number, applyId: IndicatorId | undefined,
+  limitMessage: string
+): IndicatorSet[] {
+  const previous = new Map(library)
+  try {
+    installLibrary(prepared)
+    return panes.map((pane, index) => {
+      const next = migrateFormulas(pane, previous)
+      if (applyId && index === target) {
+        const def = library.get(applyId)?.definition
+        if (!def) throw Error('找不到要添加的指标')
+        next[def.isMain ? 'overlays' : 'subPanes'].push(makeInstance(def.id))
+      }
+      if (next.subPanes.length > MAX_SUB_PANES) throw Error(limitMessage)
+      return next
+    })
+  } finally {
+    installLibrary(previous)
   }
 }

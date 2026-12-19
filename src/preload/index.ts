@@ -124,6 +124,8 @@ const api = {
   setTimezone: (timezone: string) => ipcRenderer.invoke(IPC.SETTINGS_SET_TIMEZONE, timezone),
   getLocale: () => ipcRenderer.invoke(IPC.SETTINGS_GET_LOCALE),
   setLocale: (locale: string) => ipcRenderer.invoke(IPC.SETTINGS_SET_LOCALE, locale),
+  getFormulas: () => ipcRenderer.invoke(IPC.FORMULAS_GET),
+  setFormulas: (items: unknown, prefs: unknown) => ipcRenderer.invoke(IPC.FORMULAS_SET, items, prefs),
   getIndicatorPrefs: () => ipcRenderer.invoke(IPC.SETTINGS_GET_INDICATOR_PREFS),
   setIndicatorPrefs: (prefs: any) =>
     ipcRenderer.invoke(IPC.SETTINGS_SET_INDICATOR_PREFS, prefs),
