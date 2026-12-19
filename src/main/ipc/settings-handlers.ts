@@ -1,3 +1,4 @@
+import { tdxBusy } from '../services/tdx-import'
 // ============================================================
 // TraderRewind — 设置 IPC（数据目录管理）
 // ============================================================
@@ -97,6 +98,7 @@ export function registerSettingsHandlers(): void {
       return { ok: true, ...storageInfo() }
     }
 
+    if (kind === 'kline' && tdxBusy()) return { ok: false, error: '通达信导入期间无法切换行情库' }
     closeDatabaseKind(kind)
     let copied = false
     try {

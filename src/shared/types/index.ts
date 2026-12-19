@@ -4,9 +4,9 @@
 
 // ---------- 枚举 ----------
 
-export type Market = 'fx' | 'cn_futures' | 'us_futures'
+export type Market = 'fx' | 'cn_futures' | 'us_futures' | 'cn_stock'
 export type DatasetKind = 'bar' | 'tick'
-export type DatasetSource = 'imported' | 'system'
+export type DatasetSource = 'imported' | 'system' | 'tdx'
 export type SessionSource = 'manual' | 'backtest' | 'imported_replay'
 export type SymbolRole = 'tradable' | 'reference'
 export type OrderType = 'buy' | 'sell' | 'buy_limit' | 'sell_limit' | 'buy_stop' | 'sell_stop' | 'buy_stop_limit' | 'sell_stop_limit'

@@ -159,9 +159,47 @@ function civilFromDays(z: number): { y: number; m: number; d: number } {
   return { y: y + (m <= 2 ? 1 : 0), m, d }
 }
 
+/** A 股原始周期不能拆分。日历周期均可由日线聚合。 */
+export function supportsStockTf(base: string | undefined, id: string): boolean {
+  if (!base) return true
+  if (!isChartTimeframe(id)) return false
+  const sec = timeframeSeconds(id)
+  const source = timeframeSeconds(base)
+  if (!sec) return true
+  if (!source || sec < source || sec % source !== 0) return false
+  return sec <= 14400 || sec % 86400 === 0
+}
+
+/** 找到当前交易周期内最后一根真实行情，跳过午休、停牌与非交易日。 */
+export function stockBucketEnd(raw: Bar[], time: number, tf: string): number {
+  const bucket = bucketStart(time, tf, true)
+  let lo = 0
+  let hi = raw.length
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (bucketStart(raw[mid].time, tf, true) <= bucket) lo = mid + 1
+    else hi = mid
+  }
+  return raw[lo - 1]?.time ?? time
+}
+
+/** 从第一个尚未揭示的原始记录继续；半根 K 线优先补完。 */
+export function nextStockTime(raw: Bar[], from: number, tf: string): number {
+  const next = raw[indexAtTime(raw, from) + 1]
+  return next ? stockBucketEnd(raw, next.time, tf) : from
+}
+
 /** 计算某时刻所属周期的起点（秒） */
-export function bucketStart(timeSec: number, id: string): number {
+export function bucketStart(timeSec: number, id: string, stock = false): number {
   const secs = timeframeSeconds(id)
+  if (stock && secs > 0 && secs <= 86400) {
+    // 北京时间 09:30 至 11:30、13:00 至 15:00。先去掉午休再分桶。
+    const open = Math.floor(timeSec / 86400) * 86400 + 90 * 60
+    const elapsed = timeSec - open
+    const trading = elapsed >= 210 * 60 ? elapsed - 90 * 60 : elapsed
+    const offset = Math.floor(Math.max(0, trading) / secs) * secs
+    return open + offset + (offset >= 120 * 60 ? 90 * 60 : 0)
+  }
   if (secs > 0) {
     // 日内周期以 UTC 自然日为锚点，保证自定义间隔（如 7 分钟）不会跨日漂移
     if (secs < 86400) {
@@ -200,7 +238,7 @@ export function bucketStart(timeSec: number, id: string): number {
  * 把 1 分钟 K 线聚合为目标周期
  * 入参需按时间升序
  */
-export function aggregateBars(bars: Bar[], id: string): Bar[] {
+export function aggregateBars(bars: Bar[], id: string, stock = false): Bar[] {
   if (bars.length === 0) return []
   if (id === 'M1') return bars
   if (!isChartTimeframe(id)) return bars
@@ -210,7 +248,7 @@ export function aggregateBars(bars: Bar[], id: string): Bar[] {
 
   for (let i = 0; i < bars.length; i++) {
     const b = bars[i]
-    const bucket = bucketStart(b.time, id)
+    const bucket = bucketStart(b.time, id, stock)
 
     if (!cur || cur.time !== bucket) {
       if (cur) out.push(cur)
@@ -247,9 +285,9 @@ export function aggregateBars(bars: Bar[], id: string): Bar[] {
  * @param cutTime 已揭示到的时刻（含）= 最后一根已揭示的 1 分钟 K 线时间
  * @returns 截断后的 K 线；桶已经走完（或该周期没有「未完成」概念）时返回 null
  */
-export function partialBucketBar(raw: Bar[], id: string, cutTime: number): Bar | null {
+export function partialBucketBar(raw: Bar[], id: string, cutTime: number, stock = false): Bar | null {
   if (raw.length === 0 || id === 'M1' || !isChartTimeframe(id)) return null
-  const bucket = bucketStart(cutTime, id)
+  const bucket = bucketStart(cutTime, id, stock)
 
   // 二分找这个桶里的第一根原始 K 线
   let lo = 0
@@ -264,14 +302,14 @@ export function partialBucketBar(raw: Bar[], id: string, cutTime: number): Bar |
       lo = mid + 1
     }
   }
-  if (first < 0 || bucketStart(raw[first].time, id) !== bucket) return null
+  if (first < 0 || bucketStart(raw[first].time, id, stock) !== bucket) return null
 
   let out: Bar | null = null
   let i = first
   for (; i < raw.length; i++) {
     const b = raw[i]
     // 出了这个桶、或者已经越过回放位置，就停
-    if (b.time > cutTime || bucketStart(b.time, id) !== bucket) break
+    if (b.time > cutTime || bucketStart(b.time, id, stock) !== bucket) break
     if (!out) out = { ...b }
     else {
       if (b.high > out.high) out.high = b.high
@@ -287,7 +325,7 @@ export function partialBucketBar(raw: Bar[], id: string, cutTime: number): Bar |
 
   // 桶里还有没揭示的 K 线 → 这根确实没走完，必须用截断版；否则就是完整的，别动它
   const next = raw[i]
-  return next && bucketStart(next.time, id) === bucket ? out : null
+  return next && bucketStart(next.time, id, stock) === bucket ? out : null
 }
 
 /** 找到时间 <= target 的最后一根 K 线下标；找不到返回 0 */

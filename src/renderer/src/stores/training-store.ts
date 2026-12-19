@@ -9,6 +9,9 @@ import { getContractSize, getContractSpec, getDigits } from '@shared/constants/c
 import { calcPnl, quoteUsdRate } from '@shared/utils/pnl'
 import {
   aggregateBars,
+  nextStockTime,
+  stockBucketEnd,
+  supportsStockTf,
   bucketStart,
   bufferToBars,
   indexAtTime,
@@ -201,6 +204,21 @@ export interface CrossRateSeries {
   direct: boolean
 }
 
+/** 按最后一条时间续读，避免长区间分钟数据被单次 IPC 行数上限截断。 */
+async function readReplayBars(id: number, from: number, to: number, stock: boolean): Promise<Bar[]> {
+  let bars: Bar[] = []
+  while (from <= to) {
+    const page = await window.api.getCandlesRange(id, from, to)
+    if (!page?.buffer || !page.count) break
+    const rows = bufferToBars(page.buffer, page.count)
+    if (!bars.length) bars = rows
+    else for (const bar of rows) bars.push(bar)
+    if (!stock || !page.more) break
+    from = rows[rows.length - 1].time + 1
+  }
+  return bars
+}
+
 /**
  * 走完一根显示周期的 K 线之后，「精确到分钟」的回放位置该落到哪。
  *
@@ -208,7 +226,8 @@ export interface CrossRateSeries {
  * 只有这样才能把「打到哪一分钟」记准，切回小周期时也不会倒退一整格。
  * 数据不够长（走到最后一段）时贴着最后一根，不越过已有行情。
  */
-function bucketEndTime(bucket: number, tf: string, raw: Bar[]): number {
+function bucketEndTime(bucket: number, tf: string, raw: Bar[], stockTf?: string): number {
+  if (stockTf) return stockBucketEnd(raw, bucket, tf)
   const lastRaw = raw.length > 0 ? raw[raw.length - 1].time : bucket
   const sec = timeframeSeconds(tf)
   if (sec > 0) return Math.min(bucket + sec - 60, lastRaw)
@@ -253,9 +272,11 @@ function partialAt(
   rawBars: Bar[],
   tf: string,
   bar: Bar | undefined,
-  cursorTime: number
+  cursorTime: number,
+  stockTf?: string
 ): Bar | null {
   if (!bar || !(cursorTime > 0)) return null
+  if (stockTf) return partialBucketBar(rawBars, tf, cursorTime, true)
   if (cursorTime >= bucketEndTime(bar.time, tf, rawBars)) return null
   return partialBucketBar(rawBars, tf, cursorTime)
 }
@@ -295,6 +316,7 @@ interface TrainingState {
   activeSession: TrainingSession | null
   symbol: string
   timeframe: string
+  stockTf?: string
   digits: number
   /** 会话区间内的全部 1 分钟 K 线 */
   rawBars: Bar[]
@@ -425,15 +447,15 @@ interface TrainingState {
   /**
    * 推进回放。
    *
-   * @param stepSeconds 一步走多少秒。
+   * @param stepTf 选中的副图周期。
    *   不传 = 走完**下一根完整的主图 K 线**（落到桶末尾）；
    *   训练页在选中副窗时会按那个窗口的周期传进来 —— 主图 M30、副窗 M1 时选中副窗，
    *   一次就只走 1 分钟，主图出现未完成的 M30 是预期行为。
    */
-  advance: (stepSeconds?: number) => void
+  advance: (stepTf?: string) => void
   markCompleted: () => void
   /**
-   * 跳到下一个交易时段的开门那根 K 线（只在「当前不在时段内」时有效）。
+   * 跳到下一个交易时段的开门那根 K 线，自定义时段仅在时段外生效。
    * 没设交易时段的会话永远返回 `no-window`，也就是功能不生效。
    */
   skipToNextTradeWindow: () => SkipTradeWindowResult
@@ -988,7 +1010,9 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
         riskPerTrade: Number(riskPerTrade) > 0 ? Number(riskPerTrade) : 100,
         startTime,
         endTime,
-        displayTimeframe: displayTimeframe ?? 'M5',
+        displayTimeframe: ds.market === 'cn_stock' && !supportsStockTf(ds.timeframe, displayTimeframe ?? '')
+          ? ds.timeframe
+          : displayTimeframe ?? 'M5',
         timezone: tz,
         tradeWindow: normalizeTradeWindow(tradeWindow)
       })
@@ -1028,11 +1052,13 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
         return
       }
 
-      const tf =
+      const stockTf: string | undefined = dataset.market === 'cn_stock' ? dataset.timeframe : undefined
+      const preferred =
         session.display_timeframe && isChartTimeframe(session.display_timeframe)
           ? session.display_timeframe
           : 'M5'
 
+      const tf = stockTf && !supportsStockTf(stockTf, preferred) ? stockTf : preferred
       const from = session.start_time ?? dataset.first_time
       const to = session.end_time ?? dataset.last_time
       /**
@@ -1047,12 +1073,9 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
         dataset.first_time || from,
         from - warmupSeconds(tf)
       )
-      const range: any = await window.api.getCandlesRange(dataset.id, warmFrom, to)
-      const rawBars = range?.buffer
-        ? bufferToBars(range.buffer as ArrayBuffer, Number(range.count) || 0)
-        : []
+      const rawBars = await readReplayBars(dataset.id, warmFrom, to, !!stockTf)
 
-      const bars = aggregateBars(rawBars, tf)
+      const bars = aggregateBars(rawBars, tf, !!stockTf)
       /** 会话真正开始的那一根在数组里的下标（前面是预热 K 线，所以通常不是 0） */
       const startIndex = firstIndexAtOrAfter(bars, from)
       /**
@@ -1062,7 +1085,9 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
        *  · 数据集本身没有更早的数据（startIndex === 0，比如下载的数据刚好从训练起点开始）：
        *    退回老办法先跳过一小段。否则第一眼只有一根 K 线，照样没法判断该不该下单。
        */
-      const openingIndex = startIndex > 0 ? startIndex : computeInitialCursor(bars.length)
+      const openingIndex = startIndex > 0
+        ? Math.min(startIndex, Math.max(0, bars.length - 1))
+        : computeInitialCursor(bars.length)
 
       // 恢复进度：
       // 1) 已完成（或回放走到头）的会话：直接停在最后一根，图表整段完整展示
@@ -1077,7 +1102,8 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
         bars.length > 0 &&
         session.current_bar_time >= bars[0].time
       ) {
-        cursor = Math.max(openingIndex, indexAtTime(bars, session.current_bar_time))
+        const saved = indexAtTime(bars, session.current_bar_time)
+        cursor = stockTf ? saved : Math.max(openingIndex, saved)
       } else if (session.display_timeframe === tf && session.current_index > 0) {
         cursor = Math.max(openingIndex, Math.min(bars.length - 1, session.current_index))
       } else {
@@ -1099,10 +1125,12 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
           : session.current_bar_time != null &&
               bars.length > 0 &&
               session.current_bar_time >= bars[0].time
-            ? Math.min(session.current_bar_time, lastRawTime)
+            ? stockTf && rawBars.length
+              ? rawBars[indexAtTime(rawBars, session.current_bar_time)].time
+              : Math.min(session.current_bar_time, lastRawTime)
             : // 全新会话：起点那根算「已走完」，否则第一眼会看到一根只有 1 分钟的残线
               cursorBar
-              ? bucketEndTime(cursorBar.time, tf, rawBars)
+              ? bucketEndTime(cursorBar.time, tf, rawBars, stockTf)
               : 0
 
       // 先把时区切到该会话打单时记录的时区，再落状态，
@@ -1136,13 +1164,14 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
         crossRate,
         symbol: dataset.symbol ?? '',
         timeframe: tf,
-        digits: getDigits(dataset.symbol ?? ''),
+        stockTf,
+        digits: stockTf ? 2 : getDigits(dataset.symbol ?? ''),
         rawBars,
         bars,
         cursor,
         cursorTime,
         // 当前这根可能还没走完（在大周期上只算到 cursorTime），图表和价格都用它
-        partialBar: partialAt(rawBars, tf, cursorBar, cursorTime),
+        partialBar: partialAt(rawBars, tf, cursorBar, cursorTime, stockTf),
         // 换了回测集，上一集选中的那笔单子必须丢掉：
         // 否则它的开/关仓价格线会继续画在新会话的图上，价位完全对不上。
         focusedTrade: null,
@@ -1172,7 +1201,7 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
         completedAt: session.completed_at ?? null,
         // 已完成的回测集一打开就停在最后一根，不该再自动弹报告（最后一根没走完时不算）
         openedAtEnd:
-          cursor >= bars.length - 1 && partialAt(rawBars, tf, cursorBar, cursorTime) == null,
+          cursor >= bars.length - 1 && partialAt(rawBars, tf, cursorBar, cursorTime, stockTf) == null,
         loading: false
       })
     } catch (e: any) {
@@ -1198,6 +1227,7 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
     useTimezoneStore.getState().useSessionTimezone(null)
     set({
       activeSession: null,
+      stockTf: undefined,
       crossRate: null,
       rawBars: [],
       bars: [],
@@ -1241,12 +1271,14 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
   },
 
   setTimeframe: (tf) => {
+    const { stockTf } = get()
+    if (!supportsStockTf(stockTf, tf)) return
     const { rawBars, bars: curBars, cursor, cursorTime, playing, initialTime } = get()
     if (rawBars.length === 0) {
       set({ timeframe: tf })
       return
     }
-    const bars = aggregateBars(rawBars, tf)
+    const bars = aggregateBars(rawBars, tf, !!stockTf)
     // 锚点必须是「精确的回放时间」，不能用当前周期的桶起点。
     // 用桶起点会逐层量化：M1 1081(18:00) → H4 5 → D1 1(当日 00:00) → 再切回 M1 就退回当日第一根，
     // 看起来就是「切周期把进度重置了」。
@@ -1268,7 +1300,7 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
       // 注意：cursorTime 保持原值（更精确），不要写回新周期的桶起点 ——
       // 正因为它留着「13:20」，切到 H1 后这一根才知道该截断到 13:20，
       // 而不是把整根 H1（含 13:59 收盘价）画出来。
-      partialBar: partialAt(rawBars, tf, bars[nextCursor], anchor),
+      partialBar: partialAt(rawBars, tf, bars[nextCursor], anchor, stockTf),
       initialCursor: nextInitial,
       playing
     })
@@ -1293,12 +1325,10 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
       const from = session.start_time ?? dataset.first_time
       const to = session.end_time ?? dataset.last_time
       const warmFrom = Math.max(dataset.first_time || from, from - warmupSeconds(tf))
-      const range: any = await window.api.getCandlesRange(dataset.id, warmFrom, to)
-      const nextRaw = range?.buffer
-        ? bufferToBars(range.buffer as ArrayBuffer, Number(range.count) || 0)
-        : []
+      const nextRaw = await readReplayBars(dataset.id, warmFrom, to, !!st.stockTf)
       if (nextRaw.length === 0) return
-      const nextBars = aggregateBars(nextRaw, tf)
+      if (get().activeSession?.id !== session.id || get().timeframe !== tf) return
+      const nextBars = aggregateBars(nextRaw, tf, !!st.stockTf)
       // 锚点用「精确回放时间」：数组前缀长度变了，下标必然跟着错位
       const now = get()
       const anchor = now.cursorTime || now.bars[now.cursor]?.time || 0
@@ -1311,7 +1341,7 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
         cursor: nextCursor,
         initialCursor: nextInitial,
         initialTime: nextBars[nextInitial]?.time ?? 0,
-        partialBar: partialAt(nextRaw, tf, nextBars[nextCursor], now.cursorTime)
+        partialBar: partialAt(nextRaw, tf, nextBars[nextCursor], now.cursorTime, st.stockTf)
       })
     } catch (e: any) {
       set({ error: e?.message ?? String(e) })
@@ -1341,13 +1371,16 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
     get().persistState()
   },
 
-  advance: (stepSeconds) => {
+  advance: (stepTf) => {
+    const { stockTf } = get()
+    if (stepTf && !supportsStockTf(stockTf, stepTf)) return
+    const stepSeconds = stepTf ? timeframeSeconds(stepTf) : 0
     const { cursor, bars, rawBars, timeframe, cursorTime } = get()
     if (bars.length === 0) return
 
     const first = bars[0].time
     const lastBar = bars[bars.length - 1]
-    const lastEnd = bucketEndTime(lastBar.time, timeframe, rawBars)
+    const lastEnd = bucketEndTime(lastBar.time, timeframe, rawBars, stockTf)
     const from = Math.max(cursorTime || bars[cursor]?.time || first, first)
 
     /**
@@ -1364,7 +1397,9 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
      */
     const step = stepSeconds && stepSeconds > 0 ? stepSeconds : 0
     let to: number
-    if (step > 0) {
+    if (stockTf) {
+      to = nextStockTime(rawBars, from, stepTf ?? timeframe)
+    } else if (step > 0) {
       to = Math.min(from + step, lastEnd)
     } else {
       const nextBar = bars[Math.min(cursor + 1, bars.length - 1)]
@@ -1380,7 +1415,7 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
     set({
       cursor: next,
       cursorTime: to,
-      partialBar: partialAt(rawBars, timeframe, bar, to)
+      partialBar: partialAt(rawBars, timeframe, bar, to, stockTf)
     })
     // 走到区间最后一根 = 这个回测集完成
     if (to >= lastEnd) get().markCompleted()
@@ -1402,7 +1437,7 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
        * 成交时间：只是一根内部往前推了几分钟，就按这一分钟记；
        * 一步跨进了新的一根，就按那根的起点记（跟以前逐根推进的口径一致）。
        */
-      const fillTime = next === cursor ? to : bar.time
+      const fillTime = stockTf || next === cursor ? to : bar.time
       for (const pos of [...get().positions]) {
         const stopIsProfit =
           pos.sl != null &&
@@ -1430,13 +1465,13 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
   skipToNextTradeWindow: () => {
     const { bars, cursor, cursorTime, timeframe, rawBars, positions, completedAt } = get()
     const w = activeTradeWindow()
-    // 没设时段 = 全天都能做单，没有「下一个时段」这回事，快捷键就当没按
-    if (!w) return 'no-window'
+    const { stockTf } = get()
+    if (!w && !stockTf) return 'no-window'
     if (bars.length === 0) return 'no-data'
 
     const tz = useTimezoneStore.getState().effective
     const now = cursorTime || bars[cursor]?.time || 0
-    if (inTradeWindow(now, tz, w)) return 'in-window'
+    if (w && inTradeWindow(now, tz, w)) return 'in-window'
 
     /**
      * 跳过的那段 K 线不会逐根判止损止盈 —— 那正是 advance 每根都要做的事。
@@ -1445,6 +1480,28 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
      */
     if (positions.length > 0) return 'has-positions'
 
+    if (stockTf) {
+      // 用原始记录定位开市，不让跨午休的主图提前展示整个下午。
+      const day = Math.floor(now / 86400) * 86400
+      const afternoon = day + 5 * 3600
+      const target = w ? nextTradeWindowStart(now, tz, w)
+        : now < afternoon ? afternoon : day + 86400 + 90 * 60
+      if (target == null) return 'no-data'
+      let i = firstIndexAtOrAfter(rawBars, target)
+      while (w && i < rawBars.length && !inTradeWindow(rawBars[i].time, tz, w)) i++
+      if (i >= rawBars.length || rawBars[i].time <= now) return 'no-data'
+      const time = rawBars[i].time
+      const idx = indexAtTime(bars, time)
+      set({
+        playing: false, cursor: idx, cursorTime: time,
+        partialBar: partialAt(rawBars, timeframe, bars[idx], time, stockTf),
+        focusNote: null
+      })
+      if (completedAt == null && i === rawBars.length - 1) get().markCompleted()
+      get().persistSoon()
+      return 'ok'
+    }
+    if (!w) return 'no-window'
     const target = nextTradeWindowStart(now, tz, w)
     if (target == null) return 'no-data'
 
@@ -1477,7 +1534,7 @@ export const useTrainingStore = create<TrainingState>((set, get) => ({
     const start = Math.max(0, Math.min(bars.length - 1, initialCursor))
     const startBar = bars[start]
     // 起点那根算「已走完」：和新建会话一致的基线，否则重开后第一眼是一根残线
-    const startTime = startBar ? bucketEndTime(startBar.time, timeframe, rawBars) : 0
+    const startTime = startBar ? bucketEndTime(startBar.time, timeframe, rawBars, get().stockTf) : 0
     set({
       playing: false,
       positions: [],

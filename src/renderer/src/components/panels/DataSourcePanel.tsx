@@ -16,6 +16,7 @@ import {
   Upload
 } from 'lucide-react'
 import clsx from 'clsx'
+import { IPC } from '@shared/constants/ipc'
 import { useDownloadStore, type DatasetRow } from '../../stores/download-store'
 import { ProgressBar } from '../common/ProgressBar'
 import { DateRangePicker } from '../common/DateRangePicker'
@@ -110,7 +111,9 @@ export function DataSourcePanel(): React.JSX.Element {
 
   const [search, setSearch] = useState('')
   /** 导入 / 导出进行中：按钮置灰，避免连点出两个保存对话框 */
-  const [dbBusy, setDbBusy] = useState<'export' | 'import' | null>(null)
+  const progress = useDownloadStore((s) => s.tdxProgress)
+  const [localBusy, setDbBusy] = useState<'export' | 'import' | 'tdx' | null>(null)
+  const dbBusy = progress ? 'tdx' : localBusy
   const [dbMsg, setDbMsg] = useState<{ tone: 'ok' | 'bad'; text: string } | null>(null)
 
   useEffect(() => {
@@ -300,21 +303,21 @@ export function DataSourcePanel(): React.JSX.Element {
     })
   }
 
-  const runImport = async (): Promise<void> => {
+  const runImport = async (format: 'db' | 'tdx' = 'db'): Promise<void> => {
     if (dbBusy) return
-    setDbBusy('import')
+    setDbBusy(format === 'tdx' ? 'tdx' : 'import')
     setDbMsg(null)
-    const r = await importDatasetsDb()
+    const r = await importDatasetsDb(format)
     setDbBusy(null)
     if (r.canceled) return
-    if (!r.ok && (r.added ?? 0) === 0 && (r.merged ?? 0) === 0) {
+    if (!r.ok && !r.stopped && (r.added ?? 0) === 0 && (r.merged ?? 0) === 0) {
       setDbMsg({ tone: 'bad', text: t('ds.dbFailed', { msg: r.error ?? '' }) })
       return
     }
     setDbMsg({
       tone: r.ok ? 'ok' : 'bad',
       text:
-        t('ds.importDone', {
+        (r.stopped ? t('ds.tdxStopped') + ' · ' : '') + t('ds.importDone', {
           added: r.added ?? 0,
           merged: r.merged ?? 0,
           bars: formatNumber(r.bars ?? 0)
@@ -666,7 +669,16 @@ export function DataSourcePanel(): React.JSX.Element {
               {datasets.length}
             </span>
 
-            <div className="ml-auto flex items-center gap-1.5">
+            <div className="ml-auto flex flex-wrap items-center justify-end gap-1.5">
+              <button
+                onClick={() => void runImport('tdx')}
+                disabled={dbBusy !== null}
+                title={t('ds.tdxHint')}
+                className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] px-2 py-1 text-[10.5px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:opacity-50"
+              >
+                {dbBusy === 'tdx' ? <Loader2 size={11} className="animate-spin" /> : <Upload size={11} />}
+                {t('ds.importTdx')}
+              </button>
               <button
                 onClick={() => void runImport()}
                 disabled={dbBusy !== null}
@@ -703,6 +715,14 @@ export function DataSourcePanel(): React.JSX.Element {
             </div>
           </div>
 
+          {progress && (
+            <div className="mb-2 flex items-center gap-3 text-xs text-[var(--text-secondary)]">
+              <span>{progress.index}/{progress.total} · {progress.file}</span>
+              <progress className="flex-1" max={100} value={progress.percent} />
+              <span>{progress.percent}%</span>
+              <button onClick={() => window.api.send(IPC.TDX_CANCEL)}>{t('ds.cancel')}</button>
+            </div>
+          )}
           {dbMsg && (
             <div
               className={clsx(

@@ -17,6 +17,8 @@ import type {
 import { CandleJob, isCandleSource } from '../services/candle-api'
 import { sharedCtraderClient, probeLocalMcp } from '../services/ctrader-mcp'
 import { listDatasetsWithGroup, deleteDatasetById } from '../db/dataset-repo'
+import { cancelTdx, importTdx } from '../services/tdx-import'
+import { getMarketDb } from '../db/connection'
 import { exportKlineDb, importKlineDb } from '../db/kline-export'
 
 /** 从路径里取文件名，导入失败时用来指认是哪个文件 */
@@ -271,19 +273,25 @@ export function registerDataHandlers(): void {
     }
   })
 
-  // 从 .db 导入（支持一次选多个文件）
-  ipcMain.handle(IPC.DATA_IMPORT_DB, async (e) => {
+  ipcMain.on(IPC.TDX_CANCEL, (e) => cancelTdx(e.sender.id))
+
+  // 只读取用户在原生对话框中选择的文件。
+  ipcMain.handle(IPC.DATA_IMPORT_DB, async (e, format: 'db' | 'tdx' = 'db') => {
     const win = BrowserWindow.fromWebContents(e.sender)
     if (!win) return { ok: false, error: '窗口不可用' }
 
     const picked = await dialog.showOpenDialog(win, {
-      title: '导入 K 线数据',
-      filters: [{ name: 'SQLite 数据库', extensions: ['db', 'sqlite', 'sqlite3'] }],
+      title: format === 'tdx' ? '导入通达信 A 股行情（可多选）' : '导入 K 线数据',
+      filters: format === 'tdx'
+        ? [{ name: '通达信 A 股', extensions: ['day', 'lc1', 'lc5'] }]
+        : [{ name: 'SQLite 数据库', extensions: ['db', 'sqlite', 'sqlite3'] }],
       properties: ['openFile', 'multiSelections']
     })
     if (picked.canceled || picked.filePaths.length === 0) return { ok: false, canceled: true }
 
-    const added: string[] = []
+    if (format === 'tdx') return importTdx(picked.filePaths, getMarketDb().name, e.sender)
+
+    let added = 0
     const failures: string[] = []
     let merged = 0
     let bars = 0
@@ -293,7 +301,7 @@ export function registerDataHandlers(): void {
         const r = importKlineDb(file)
         merged += r.merged
         bars += r.bars
-        if (r.added > 0) added.push(...Array(r.added).fill(fileNameOf(file)))
+        added += r.added
         if (r.skipped.length > 0) failures.push(...r.skipped)
         console.log(`[导入] ${file}: 新增 ${r.added} / 合并 ${r.merged} / ${r.bars} 根 K 线`)
       } catch (err: any) {
@@ -305,7 +313,7 @@ export function registerDataHandlers(): void {
     return {
       ok: failures.length === 0,
       files: picked.filePaths.length,
-      added: added.length,
+      added,
       merged,
       bars,
       error: failures.length > 0 ? failures.join('；') : undefined

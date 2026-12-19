@@ -108,7 +108,7 @@ const api = {
   /** 导出为独立 .db；ids 传 null = 全部 */
   exportDatasetsDb: (ids: number[] | null) => ipcRenderer.invoke(IPC.DATA_EXPORT_DB, { ids }),
   /** 从 .db 导入并合并进本地行情库 */
-  importDatasetsDb: () => ipcRenderer.invoke(IPC.DATA_IMPORT_DB),
+  importDatasetsDb: (format: 'db' | 'tdx' = 'db') => ipcRenderer.invoke(IPC.DATA_IMPORT_DB, format),
 
   // ----- 应用设置（数据目录） -----
   getStorageInfo: () => ipcRenderer.invoke(IPC.SETTINGS_GET),

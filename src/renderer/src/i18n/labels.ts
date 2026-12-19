@@ -75,6 +75,7 @@ const enLabels: Record<string, string> = {
     'Needs a proxy from mainland China; use this one when OKX is unreachable',
   'OKX 加密': 'OKX crypto',
   'Binance 加密': 'Binance crypto',
+  '通达信 A 股': 'Tongdaxin A-shares',
 
   // 汇率来源说明
   '美元报价，无需换算': 'Quoted in USD — no conversion needed',

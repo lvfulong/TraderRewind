@@ -507,7 +507,7 @@ export function registerDbHandlers(): void {
       view[base + 4] = row.close
       view[base + 5] = row.volume
     })
-    return { buffer, count: rows.length }
+    return { buffer, count: rows.length, more: rows.length === 600000 && rows[rows.length - 1].time < toTime }
   })
 
   console.log('[IPC] Database handlers registered')

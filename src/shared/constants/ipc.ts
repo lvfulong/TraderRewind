@@ -183,6 +183,8 @@ export const IPC = {
   /** 把数据集导出成一个独立的 .db 文件 */
   DATA_EXPORT_DB: 'data:exportDb',
   /** 从 .db 文件导入数据集，合并进本地行情库 */
+  TDX_PROGRESS: 'data:tdxProgress',
+  TDX_CANCEL: 'data:tdxCancel',
   DATA_IMPORT_DB: 'data:importDb',
 
   // ----- 应用设置（数据目录等） -----

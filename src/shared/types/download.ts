@@ -149,7 +149,15 @@ export interface DbExportResult {
 }
 
 /** 导入 .db 的结果 */
+export interface TdxProgress {
+  file: string
+  index: number
+  total: number
+  percent: number
+}
+
 export interface DbImportResult {
+  stopped?: boolean
   ok: boolean
   canceled?: boolean
   files?: number

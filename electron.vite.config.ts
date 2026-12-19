@@ -27,6 +27,7 @@ export default defineConfig({
           // 主进程入口
           index: resolve('src/main/index.ts'),
           // bi5 解压 worker（独立线程，避免解压占满主线程）
+          'tdx-import.worker': resolve('src/main/workers/tdx-import.worker.ts'),
           'bi5-decode.worker': resolve('src/main/workers/bi5-decode.worker.ts')
         }
       }

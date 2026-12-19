@@ -3,11 +3,13 @@
 // ============================================================
 
 import { create } from 'zustand'
+import { IPC } from '@shared/constants/ipc'
 import type {
   BarTimeframe,
   DataSourceDescriptor,
   DbExportResult,
   DbImportResult,
+  TdxProgress,
   DownloadSnapshot,
   McpStatus
 } from '@shared/types/download'
@@ -30,6 +32,7 @@ export interface DatasetRow {
 
 interface DownloadState {
   // 目录
+  tdxProgress?: TdxProgress
   catalog: DataSourceDescriptor[]
   catalogLoaded: boolean
   /** 正在重新拉取目录（「刷新品种」按钮转圈用） */
@@ -79,7 +82,7 @@ interface DownloadState {
   /** 导出为独立 .db；ids 传 null = 全部 */
   exportDatasetsDb: (ids: number[] | null) => Promise<DbExportResult>
   /** 从 .db 导入，成功后自动刷新已下载列表 */
-  importDatasetsDb: () => Promise<DbImportResult>
+  importDatasetsDb: (format?: 'db' | 'tdx') => Promise<DbImportResult>
 }
 
 // 代理设置的落库防抖：用户逐字符输入时不要每次都写一遍
@@ -368,9 +371,12 @@ export const useDownloadStore = create<DownloadState>((set, get) => ({
     }
   },
 
-  importDatasetsDb: async () => {
+  importDatasetsDb: async (format) => {
+    const off = format === 'tdx'
+      ? window.api.on(IPC.TDX_PROGRESS, (tdxProgress: TdxProgress) => set({ tdxProgress }))
+      : undefined
     try {
-      const result = (await window.api.importDatasetsDb()) as DbImportResult
+      const result = (await window.api.importDatasetsDb(format)) as DbImportResult
       // 导入会新增 / 扩展数据集，列表必须重拉，否则界面还停在导入前的样子
       if (result?.ok || (result?.added ?? 0) > 0 || (result?.merged ?? 0) > 0) {
         await get().loadDatasets()
@@ -378,6 +384,9 @@ export const useDownloadStore = create<DownloadState>((set, get) => ({
       return result
     } catch (e: any) {
       return { ok: false, error: e?.message ?? String(e) }
+    } finally {
+      off?.()
+      if (off) set({ tdxProgress: undefined })
     }
   }
 }))

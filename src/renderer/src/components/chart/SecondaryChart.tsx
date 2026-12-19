@@ -36,6 +36,7 @@ import clsx from 'clsx'
 import type { Bar, ClosedTrade, Position } from '../../stores/training-store'
 import {
   BASE_TIMEFRAMES,
+  supportsStockTf,
   aggregateBars,
   indexAtTime,
   timeframeCode,
@@ -73,6 +74,7 @@ import { IndicatorLegend, type IndicatorRow } from './IndicatorLegend'
 
 interface Props {
   /** 1 分钟原始 K 线（本会话全量） */
+  stockTf?: string
   rawBars: Bar[]
   /** 当前已揭示到哪一秒（含）—— 副图只能画到这儿 */
   revealTime: number
@@ -223,6 +225,7 @@ function latestLogicalRange(lastIndex: number, span: number, pad: number): Range
 }
 
 export function SecondaryChart({
+  stockTf,
   rawBars,
   revealTime,
   timeframe,
@@ -357,12 +360,12 @@ export function SecondaryChart({
    */
   const bars = useMemo(() => {
     if (rawBars.length === 0) return []
-    if (!revealTime) return aggregateBars(rawBars, timeframe)
+    if (!revealTime) return aggregateBars(rawBars, timeframe, !!stockTf)
     const cut = indexAtTime(rawBars, revealTime)
     const end = rawBars[cut] && rawBars[cut].time <= revealTime ? cut + 1 : 0
     if (end <= 0) return []
-    return aggregateBars(rawBars.slice(0, end), timeframe)
-  }, [rawBars, timeframe, revealTime])
+    return aggregateBars(rawBars.slice(0, end), timeframe, !!stockTf)
+  }, [rawBars, timeframe, revealTime, stockTf])
   barsRef.current = bars
 
   // ---------- 建图 ----------
@@ -1734,7 +1737,7 @@ export function SecondaryChart({
 
   const tfMenu = (
     <div className="absolute left-0 top-full z-40 mt-1 w-[136px] rounded-md border border-[var(--border-strong)] bg-[var(--surface-1)] p-1 shadow-2xl">
-      {BASE_TIMEFRAMES.map((o) => (
+      {BASE_TIMEFRAMES.filter((o) => supportsStockTf(stockTf, o.id)).map((o) => (
         <button
           key={o.id}
           onClick={() => {

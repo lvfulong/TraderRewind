@@ -41,7 +41,6 @@ import {
   useTrainingStore,
   quoteUsdRate,
   crossRateAt,
-  activeTradeWindow,
   tradeWindowBlock,
   MAX_TRADE_TAGS,
   MAX_TRADE_TAG_LEN,
@@ -63,7 +62,7 @@ import {
   DEFAULT_TOOLBAR_TIMEFRAMES,
   timeframeCode,
   timeframeName,
-  timeframeSeconds
+  supportsStockTf
 } from '@shared/utils/timeframe'
 import {
   OVERLAYS,
@@ -333,6 +332,7 @@ export function TrainingPane(): React.JSX.Element {
   const { t, locale } = useT()
   const datasets = useTrainingStore((s) => s.datasets)
   const sessions = useTrainingStore((s) => s.sessions)
+  const stockTf = useTrainingStore((s) => s.stockTf)
   const activeSession = useTrainingStore((s) => s.activeSession)
   const symbol = useTrainingStore((s) => s.symbol)
   const timeframe = useTrainingStore((s) => s.timeframe)
@@ -478,7 +478,7 @@ export function TrainingPane(): React.JSX.Element {
   const [tool, setTool] = useState<DrawingType | null>(null)
   const [indicatorMenu, setIndicatorMenu] = useState(false)
   // 工具栏显示的周期（可配置）
-  const [toolbarTfs, setToolbarTfs] = useState<string[]>(() => {
+  const [savedTfs, setToolbarTfs] = useState<string[]>(() => {
     try {
       const raw = localStorage.getItem('tr:toolbarTimeframes')
       const arr = raw ? JSON.parse(raw) : null
@@ -488,6 +488,11 @@ export function TrainingPane(): React.JSX.Element {
     }
     return [...DEFAULT_TOOLBAR_TIMEFRAMES]
   })
+  const toolbarTfs = useMemo(() => {
+    if (!stockTf) return savedTfs
+    const allowed = savedTfs.filter((id) => supportsStockTf(stockTf, id))
+    return allowed.includes(timeframe) ? allowed : [...allowed, timeframe]
+  }, [stockTf, savedTfs, timeframe])
   const [tfMenuOpen, setTfMenuOpen] = useState(false)
   const [tfDraft, setTfDraft] = useState<string[]>([])
   // 用户创建过的自定义周期（持久化，排在列表最上方）
@@ -621,6 +626,7 @@ export function TrainingPane(): React.JSX.Element {
     const n = Math.floor(Number(customVal))
     if (!Number.isFinite(n) || n < 1 || n > 10080) return
     const id = `C${n}`
+    if (!supportsStockTf(stockTf, id)) return
     setCustomTfs((prev) => (prev.includes(id) ? prev : [...prev, id]))
     setTfOrder((prev) => buildTfOrder(prev, [...customTfs, id]))
     setTfDraft((prev) =>
@@ -641,6 +647,11 @@ export function TrainingPane(): React.JSX.Element {
     if (next.length > MAX_TOOLBAR_TFS) {
       const keep = next.filter((x) => x !== timeframe).slice(0, MAX_TOOLBAR_TFS - 1)
       next = [...keep, timeframe]
+    }
+    // A 股切换周期时保留其它市场使用的较短周期。
+    if (stockTf) {
+      const hidden = savedTfs.filter(id => !supportsStockTf(stockTf, id) && !next.includes(id))
+      next = [...next, ...hidden].slice(0, MAX_TOOLBAR_TFS)
     }
     setToolbarTfs(next)
     localStorage.setItem('tr:toolbarTimeframes', JSON.stringify(next))
@@ -865,7 +876,7 @@ export function TrainingPane(): React.JSX.Element {
   /**
    * 跳到下一个交易时段。
    *
-   * 只有「设了交易时段」且「当前不在时段内」才真的跳；其余情况 store 会把原因
+   * A 股默认按早午盘跳转。不能跳转时 store 会把原因
    * 返回回来，这里翻译成一句话弹出去 —— 按了没反应是最难排查的交互。
    */
   const jumpToNextWindow = (): void => {
@@ -942,7 +953,10 @@ export function TrainingPane(): React.JSX.Element {
    * 跟随的窗口围着主图转（在哪个跟随窗里拖，其余跟随窗也会经主图跟过来）；
    * 不跟随的窗口跟主图脱钩，可以自己缩放/平移，回放往前走也不打扰它。
    */
-  const [subCharts, setSubCharts] = useState<SubChartState[]>(loadSubCharts)
+  const [savedSubs, setSubCharts] = useState<SubChartState[]>(loadSubCharts)
+  const subCharts = useMemo(() => savedSubs.map((sub) =>
+    stockTf && !supportsStockTf(stockTf, sub.tf) ? { ...sub, tf: stockTf } : sub
+  ), [savedSubs, stockTf])
   /**
    * 当前选中的是哪个窗口（'main' 或某个副窗的 id）。
    * 选中的那个是方向键切周期的落点、也是「从日志点一笔单子跳过去」的目标。
@@ -974,8 +988,8 @@ export function TrainingPane(): React.JSX.Element {
   )
 
   useEffect(() => {
-    localStorage.setItem('tr:subCharts', JSON.stringify(subCharts))
-  }, [subCharts])
+    localStorage.setItem('tr:subCharts', JSON.stringify(savedSubs))
+  }, [savedSubs])
   useEffect(() => {
     localStorage.setItem('tr:activePane', activePane)
   }, [activePane])
@@ -1229,10 +1243,9 @@ export function TrainingPane(): React.JSX.Element {
    *
    * 主图 M30、副窗 M1 时，选中副窗按一下（或播放一格）就只走 1 分钟，
    * 副窗才能一根一根看；选中主图则还是原来的「一根 M30」。
-   * 日历周期（W1/MN1/Q1/Y1）没有固定秒数，返回 0，store 会退回「主图一根」的老口径。
+   * A 股按实际交易记录推进，其他市场的日历周期仍按主图推进。
    */
   const stepTf = activeSub?.tf ?? timeframe
-  const advanceStep = timeframeSeconds(stepTf)
   /**
    * 回放的终点：最后一根也走完了（`partialBar` 为 null）。
    * 只看下标会在大周期最后一根还没走完时就把「下一根」禁掉。
@@ -1250,9 +1263,9 @@ export function TrainingPane(): React.JSX.Element {
    * 选中副窗时仍然按副窗周期走，主图出现未完成的粗周期 K 线是预期行为。
    */
   const advanceSelected = useCallback((): void => {
-    if (activeSub) advance(advanceStep)
+    if (activeSub) advance(stepTf)
     else advance()
-  }, [activeSub, advance, advanceStep])
+  }, [activeSub, advance, stepTf])
 
   useEffect(() => {
     void loadDatasets()
@@ -1883,8 +1896,9 @@ export function TrainingPane(): React.JSX.Element {
       const sub = subCharts.find((s) => s.id === activePane)
       if (sub) {
         e.preventDefault()
-        const i = BASE_TIMEFRAMES.findIndex((o) => o.id === sub.tf)
-        const next = BASE_TIMEFRAMES[(i + step + BASE_TIMEFRAMES.length) % BASE_TIMEFRAMES.length]
+        const choices = BASE_TIMEFRAMES.filter((o) => supportsStockTf(stockTf, o.id))
+        const i = choices.findIndex((o) => o.id === sub.tf)
+        const next = choices[(i + step + choices.length) % choices.length]
         if (next) setSubTf(sub.id, next.id)
         return
       }
@@ -1905,6 +1919,7 @@ export function TrainingPane(): React.JSX.Element {
   }, [
     activeSession,
     toolbarTfs,
+    stockTf,
     timeframe,
     setTimeframe,
     orderSide,
@@ -2302,7 +2317,7 @@ export function TrainingPane(): React.JSX.Element {
                       const row = { id, name: timeframeName(id), custom: CUSTOM_TF_RE.test(id) }
                       const checked = tfDraft.includes(row.id)
                       // 已到上限且当前项未勾选 → 不可再选
-                      const atLimit = !checked && tfDraft.length >= MAX_TOOLBAR_TFS
+                      const atLimit = !supportsStockTf(stockTf, id) || (!checked && tfDraft.length >= MAX_TOOLBAR_TFS)
                       const dragging = tfDragId === row.id
                       return (
                         <label
@@ -2319,7 +2334,7 @@ export function TrainingPane(): React.JSX.Element {
                             }
                           }}
                           title={
-                            atLimit
+                            !supportsStockTf(stockTf, id) ? t('training.stockTf') : atLimit
                               ? t('training.tfLimit', { n: MAX_TOOLBAR_TFS })
                               : t('training.tfDragHintShort')
                           }
@@ -2409,6 +2424,8 @@ export function TrainingPane(): React.JSX.Element {
                           )
                         })()}
                         <button
+                          disabled={!supportsStockTf(stockTf, 'C' + customVal)}
+                          title={!supportsStockTf(stockTf, 'C' + customVal) ? t('training.stockTf') : undefined}
                           onClick={addCustomTf}
                           className="rounded bg-[var(--c-accent)] px-2 py-1 text-[11px] font-medium text-white transition hover:brightness-110"
                         >
@@ -2956,6 +2973,7 @@ export function TrainingPane(): React.JSX.Element {
                           onWheelCapture={() => setActivePane(sub.id)}
                         >
                           <SecondaryChart
+                            stockTf={stockTf}
                             rawBars={rawBars}
                             // 只画到当前回放进度，别把以后的 K 线漏出来
                             revealTime={cursorTime}
@@ -3244,7 +3262,16 @@ export function TrainingPane(): React.JSX.Element {
                 </div>
               </div>
 
-              {/* 交易时段（只有设了时段才显示） */}
+              {stockTf && !tradeWindow && (
+                <button
+                  className="rounded-md border border-[var(--border-subtle)] px-2 py-1 text-left text-[10px] text-[var(--text-secondary)]"
+                  onClick={jumpToNextWindow}
+                  title={t('training.skipToNextWindow')}
+                >
+                  <span className="block">09:30–11:30 · 13:00–15:00 (UTC+8)</span>
+                  {t('training.skipToNextWindow')} · T
+                </button>
+              )}
               {tradeWindow && (
                 <div
                   className={clsx(
@@ -4241,6 +4268,7 @@ function NewSessionDialog({
   // 切换标的后，把区间重置到该标的最近 30 天（或全部）
   useEffect(() => {
     if (!ds) return
+    if (ds.market === 'cn_stock') setTf(ds.timeframe)
     const toKey = dayKeyUtc(ds.last_time)
     const fromTs = Math.max(ds.first_time, ds.last_time - 29 * 86400)
     setFrom(dayKeyUtc(fromTs))
@@ -4322,7 +4350,7 @@ function NewSessionDialog({
               onChange={(e) => setTf(e.target.value)}
               className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--surface-2)] px-2 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--c-accent)]"
             >
-              {BASE_TIMEFRAMES.map((o) => (
+              {BASE_TIMEFRAMES.filter((o) => supportsStockTf(ds?.market === 'cn_stock' ? ds.timeframe : undefined, o.id)).map((o) => (
                 <option key={o.id} value={o.id}>
                   {o.code} · {translateLabel(locale, o.name)}
                 </option>

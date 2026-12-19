@@ -82,6 +82,7 @@ export async function loadTradeBars(
   tf: string,
   baseTf: string
 ): Promise<Bar[]> {
+  const stock = baseTf === 'M1' && tf !== 'M1' && (await window.api.getDataset(datasetId))?.market === 'cn_stock'
   const seconds = timeframeSeconds(tf) || 300
   const entry = entryTime
   const exit = Math.max(exitTime, entry + 1)
@@ -98,7 +99,7 @@ export async function loadTradeBars(
     const raw = range?.buffer
       ? bufferToBars(range.buffer as ArrayBuffer, Number(range.count) || 0)
       : []
-    return baseTf === 'M1' && tf !== 'M1' ? aggregateBars(raw, tf) : raw
+    return baseTf === 'M1' && tf !== 'M1' ? aggregateBars(raw, tf, stock) : raw
   }
 
   let from = entry - INITIAL_BEFORE * seconds
